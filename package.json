@@ -1,6 +1,6 @@
 {
   "name": "cubed-desktop",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "CUBED desktop app",
   "author": "CUBED",
   "license": "UNLICENSED",
@@ -24,6 +24,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "drive.js",
       "offline.html",
       "package.json"
     ],

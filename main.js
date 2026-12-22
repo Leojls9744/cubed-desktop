@@ -15,6 +15,7 @@ const { existsSync } = require("node:fs");
 const http = require("node:http");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const drive = require("./drive");
 
 const APP_URL = process.env.CUBED_URL || require("./package.json").cubed.url;
 const EXTENSIONS = new Set(
@@ -32,12 +33,16 @@ const pending = [];
 // Only files the user opened through the OS in this session may be written.
 const writable = new Set();
 
-// Other apps open CUBED with a cubed:// link (cubed://open). A link only
-// starts CUBED or brings its window to the front. Nothing else in the address
-// is read, and a launch that carries a link never opens a file, whatever the
-// address or the rest of the command line says.
+// Other apps open CUBED with a cubed:// link. A link never opens a file by
+// itself, whatever the address or the rest of the command line says: the
+// addresses CUBED understands are listed in handleLink() below, each one is
+// rebuilt from checked parts, and file paths only ever resolve inside the
+// company Google Drive folder (see drive.js).
 const LINK = "cubed";
+/** The window behind the app while it loads (the app's own dark background). */
+const WINDOW_COLOR = "#0B0D13";
 const isLink = (arg) => /^cubed:/i.test(String(arg));
+const pendingLinks = [];
 
 const filesIn = (argv) =>
   argv.some(isLink)
@@ -75,7 +80,7 @@ function createWindow() {
     height: 900,
     minWidth: 380,
     minHeight: 600,
-    backgroundColor: "#0B0D13",
+    backgroundColor: WINDOW_COLOR,
     autoHideMenuBar: true,
     title: "CUBED",
     icon: path.join(__dirname, "build", "icon.png"),
@@ -144,21 +149,27 @@ if (!app.requestSingleInstanceLock()) {
   // Windows and Linux) reuses the running app.
   app.on("second-instance", (_event, argv) => {
     for (const file of filesIn(argv.slice(1))) open(file);
+    for (const link of argv.slice(1).filter(isLink).slice(0, 1)) link_(link);
     showWindow();
   });
   // macOS delivers opened files through this event.
   app.on("open-file", (event, file) => {
     event.preventDefault();
-    if (isLink(file)) return showWindow();
+    if (isLink(file)) {
+      link_(file);
+      return showWindow();
+    }
     open(file);
   });
-  // macOS delivers a cubed:// link through this one. The address is not read.
-  app.on("open-url", (event) => {
+  // macOS delivers a cubed:// link through this one.
+  app.on("open-url", (event, url) => {
     event.preventDefault();
+    link_(url);
     showWindow();
   });
   app.whenReady().then(() => {
     pending.push(...filesIn(process.argv.slice(1)));
+    for (const link of process.argv.slice(1).filter(isLink).slice(0, 1)) link_(link);
     createWindow();
     watchForUpdates();
     app.on("activate", () => {
@@ -179,6 +190,7 @@ ipcMain.on("close-now", (event) => {
 ipcMain.on("ready", () => {
   rendererReady = true;
   for (const file of pending.splice(0)) deliver(file);
+  for (const link of pendingLinks.splice(0)) void handleLink(link);
 });
 // Only the CUBED app itself may use the bridge, never a page it opened.
 const fromApp = (event) => {
@@ -192,6 +204,131 @@ ipcMain.handle("save-file", async (event, file, bytes) => {
   if (!fromApp(event)) throw new Error("Not allowed.");
   if (!writable.has(file)) throw new Error("CUBED can only save files it opened.");
   await fs.writeFile(file, Buffer.from(bytes));
+});
+
+// ---- Links: UnifyField files and the company Google Drive -------------------
+/** A link waits until the app is ready for it. */
+function link_(url) {
+  if (win && rendererReady) void handleLink(url);
+  else pendingLinks.push(String(url).slice(0, 2000));
+}
+const tell = (channel, payload) => win?.webContents.send(channel, payload);
+const busy = (on) => tell("drive-busy", on);
+
+/** A short message, with an Open folder button when there is a folder to show. */
+async function notice(message, folder) {
+  const buttons = folder ? ["Open folder", "Close"] : ["Close"];
+  const { response } = await dialog.showMessageBox(win, { type: "info", message, buttons, defaultId: 0, cancelId: buttons.length - 1, noLink: true });
+  if (folder && response === 0) shell.openPath(folder);
+}
+
+/** The company Drive folder: saved once per computer (shared with CAD Protocol), asked for the first time. */
+async function driveRoot() {
+  const appData = app.getPath("appData");
+  const known = await drive.readFolder(appData);
+  if (known) return known;
+  const start = existsSync("G:\\Shared drives") ? "G:\\Shared drives" : undefined;
+  const picked = await dialog.showOpenDialog(win, { title: "Pick the company Google Drive folder", defaultPath: start, properties: ["openDirectory"] });
+  if (picked.canceled || !picked.filePaths[0]) return "";
+  await drive.writeFolder(appData, picked.filePaths[0]);
+  return picked.filePaths[0];
+}
+
+const word = /^[A-Za-z0-9._-]{1,120}$/;
+async function handleLink(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return;
+  }
+  if (u.protocol !== "cubed:" || !win) return;
+  const host = u.hostname.toLowerCase();
+  const parts = u.pathname.split("/").filter(Boolean);
+  try {
+    if (host === "connect") {
+      // cubed://connect/<app>/<fileId>: the same file in CUBED itself.
+      if (parts.length !== 2 || !parts.every((part) => word.test(part) && !/^\.+$/.test(part))) return;
+      const name = u.searchParams.get("name");
+      const to = new URL(`/connect/${parts[0]}/${parts[1]}`, APP_URL);
+      if (name) to.searchParams.set("name", name.slice(0, 160));
+      await win.loadURL(to.toString());
+    } else if (host === "drive" && parts.length === 1) {
+      await driveLink(parts[0], u.searchParams);
+    }
+  } catch (error) {
+    busy(false);
+    console.error("Link failed", error.message);
+  }
+}
+
+async function driveLink(action, params) {
+  const root = await driveRoot();
+  if (!root) return;
+  if (action === "scan") return driveScan(root, params);
+  const made = await drive.resolve(root, params.get("path"));
+  if (made.error) return notice(made.error);
+  const { file } = made;
+  const kind = drive.ext(file);
+  let stat = null;
+  try {
+    stat = await fs.stat(file);
+  } catch {
+    // Not there.
+  }
+  if (!stat) return notice("Not found. It may have moved.", drive.nearest(root, file));
+  if (action === "folder") {
+    if (stat.isDirectory()) return void shell.openPath(file);
+    if (!drive.OPEN_EXTS.has(kind) && !drive.DEFAULT_EXTS.has(kind)) return notice("That kind of file isn't opened from a link.");
+    return shell.showItemInFolder(file);
+  }
+  if (!stat.isFile()) return notice("That isn't a file.");
+  if (action === "open" && drive.OPEN_EXTS.has(kind)) {
+    // A file Drive hasn't downloaded yet loads while the app shows its animation.
+    busy(true);
+    try {
+      await deliver(file);
+    } finally {
+      busy(false);
+    }
+  } else if (action === "default" && drive.DEFAULT_EXTS.has(kind)) {
+    const failed = await shell.openPath(file);
+    if (failed) notice("Windows could not open that file.", path.dirname(file));
+  } else {
+    notice("That kind of file isn't opened from a link.");
+  }
+}
+
+async function driveScan(root, params) {
+  const target = (params.get("app") || "").toLowerCase();
+  const project = params.get("project") || "";
+  const job = (params.get("job") || "").trim();
+  if (!/^[a-z0-9_-]{1,40}$/.test(target) || !/^\d{1,18}$/.test(project) || !/^[\w .-]{1,40}$/.test(job)) return notice("That link is not valid.");
+  const jobsPath = params.get("jobs");
+  const jobs = jobsPath ? await drive.resolve(root, jobsPath) : { file: root };
+  if (jobs.error) return notice(jobs.error);
+  busy(true);
+  let folder = "";
+  let files = [];
+  try {
+    folder = await drive.findJobFolder(jobs.file, job);
+    if (folder) files = await drive.scan(root, folder);
+  } finally {
+    busy(false);
+  }
+  if (!folder) return notice(`No folder found for job ${job}.`, jobs.file);
+  if (!files.length) return notice("No files found to link.", folder);
+  tell("drive-scan", { app: target, project, job, folder: drive.rel(root, folder), files });
+}
+
+ipcMain.handle("drive-folder", async (event) => (fromApp(event) ? drive.readFolder(app.getPath("appData")) : ""));
+ipcMain.handle("drive-pick", async (event) => {
+  if (!fromApp(event)) return "";
+  const current = await drive.readFolder(app.getPath("appData"));
+  const picked = await dialog.showOpenDialog(win, { title: "Pick the company Google Drive folder", defaultPath: current || undefined, properties: ["openDirectory"] });
+  if (picked.canceled || !picked.filePaths[0]) return current;
+  await drive.writeFolder(app.getPath("appData"), picked.filePaths[0]);
+  return picked.filePaths[0];
 });
 
 // ---- Printing ---------------------------------------------------------------
@@ -209,6 +346,20 @@ function pageRanges(text) {
   }
   return out;
 }
+/**
+ * Paper is white. Chromium paints a printed page's margin in the window's own
+ * background colour (dark here), which came out as a black frame around every
+ * page. The window is white for as long as a job takes, then dark again.
+ */
+async function onWhite(sender, job) {
+  const window = BrowserWindow.fromWebContents(sender);
+  window?.setBackgroundColor("#ffffff");
+  try {
+    return await job();
+  } finally {
+    window?.setBackgroundColor(WINDOW_COLOR);
+  }
+}
 ipcMain.handle("printers", async (event) => {
   if (!fromApp(event)) throw new Error("Not allowed.");
   const list = await event.sender.getPrintersAsync();
@@ -224,9 +375,13 @@ ipcMain.handle("print", (event, job) => {
   };
   if (job && job.printer) options.deviceName = String(job.printer);
   if (ranges.length) options.pageRanges = ranges;
-  return new Promise((resolve) => {
-    event.sender.print(options, (ok, reason) => resolve({ ok, reason: ok ? "" : reason || "Could not print" }));
-  });
+  return onWhite(
+    event.sender,
+    () =>
+      new Promise((resolve) => {
+        event.sender.print(options, (ok, reason) => resolve({ ok, reason: ok ? "" : reason || "Could not print" }));
+      }),
+  );
 });
 ipcMain.handle("save-pdf", async (event, job) => {
   if (!fromApp(event)) throw new Error("Not allowed.");
@@ -238,11 +393,13 @@ ipcMain.handle("save-pdf", async (event, job) => {
   });
   if (pick.canceled || !pick.filePath) return { ok: false, reason: "" };
   const ranges = String((job && job.pages) || "").replace(/[^0-9,\- ]/g, "");
-  const data = await event.sender.printToPDF({
-    preferCSSPageSize: true,
-    printBackground: true,
-    ...(ranges.trim() ? { pageRanges: ranges.trim() } : {}),
-  });
+  const data = await onWhite(event.sender, () =>
+    event.sender.printToPDF({
+      preferCSSPageSize: true,
+      printBackground: true,
+      ...(ranges.trim() ? { pageRanges: ranges.trim() } : {}),
+    }),
+  );
   await fs.writeFile(pick.filePath, data);
   return { ok: true, reason: "", path: pick.filePath };
 });
@@ -509,3 +666,6 @@ ipcMain.handle("sign-in", (event, publicKey) => {
 
 // For tests.
 module.exports = { newer, checkMacRelease, filesIn, isLink };
+
+// For tests only.
+if (process.env.CUBED_TEST) module.exports = { handleLink, attach: (w) => { win = w; rendererReady = true; } };

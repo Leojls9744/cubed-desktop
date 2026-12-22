@@ -48,3 +48,9 @@ How it works: the app makes a key pair and keeps the private half. It opens CUBE
 - macOS has two downloads: `arm64` for Apple Silicon Macs and `x64` for Intel Macs.
 - Phones and tablets: open CUBED in the browser and choose **Install app** / **Add to Home Screen**.
 - Run locally: `npm install && CUBED_URL=https://your-app npm start`.
+
+## 1.0.7
+
+- **Company Google Drive links.** UnifyField links open here through `cubed://`. `cubed://connect/<app>/<fileId>` opens that file in CUBED. `cubed://drive/open|default|folder|scan?...` work on files in the company Drive folder, set once per computer in `%APPDATA%\UnifyField\drive.json` (`{ "driveFolder": "G:\\Shared drives\\Company" }`, shared with CAD Protocol desktop) and shown in Settings as Drive folder. Every path is resolved inside that folder (`drive.js`): absolute, drive-letter, UNC and `..` paths are refused, links and junctions that leave the folder are refused, and only the listed extensions open (`open`: pdf, tif, tiff, png, jpg, jpeg, docx, xlsx, csv, pptx; `default`: tbc, vce, job, jxl, rw5, txt, las, laz, e57, rcp, kml, kmz, xml, dwg, dxf). Nothing is ever run. `scan` finds a job's files and the app sends them to UnifyField with `projectLinkSuggest`.
+- **Printing on white.** Chromium paints a printed page's margin in the window's background colour, which is dark here, so pages came out in a black frame. The window is white while a job prints or a PDF is saved (`onWhite` in `main.js`). The web app also keeps its margins inside the page, so older versions print right too.
+- **Icon.** The light cube on pitch black.
